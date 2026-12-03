@@ -1,6 +1,8 @@
 id: alfresco_informare_dti_saptamana_urmatoare
 namespace: company.alfresco
 tipar = re.compile(rf"^{re.escape(prefix)}-W(\d\d?)(\.[^.]+)$", re.IGNORECASE)
+
+
 description: |
   Ia ultimul fișier <Nume>-Wxx.<ext> (ex. InformareDTI-W48.xlsx) și îl încarcă din nou
   cu săptămâna calculată din data rulării: săptămâna curentă minus 1
