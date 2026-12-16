@@ -1,0 +1,558 @@
+id: transfer_send_mail_files_with_body_from_internet_to_intranet_with_send_application
+namespace: sts.transfer
+
+# ==========================================================================
+#  VERSIUNE INTARITA DIN PUNCT DE VEDERE AL SECURITATII
+#  Schimbari fata de original (pe scurt):
+#   - numele fisierului NU mai ajunge in corpul scriptului (env, nu template)
+#     => elimina injectia de comenzi prin nume de fisier
+#   - lista arhivelor serializata corect in JSON (python3), nu manual
+#   - validare stricta a numelui de fisier si a destinatarului (anti header
+#     injection SMTP)
+#   - gestionare corecta a erorii de upload (set -e nu mai o "inghite")
+#   - parola SMTP scoasa din linia de comanda (fisier .netrc, chmod 600)
+#   - output-ul brut ffsend NU se mai logheaza (poate contine owner-token)
+#   - verificari de continut: dimensiune, tip MIME, integritate zip, antivirus
+#   - mutari fara coliziuni tacute, escaping HTML in corpul mailului
+#
+#  RISC REZIDUAL (asumat la cerere): smtp_password ramane variabila de flow,
+#  deci apare in YAML / UI / export / git. Recomandarea ramane sa treci pe
+#  {{ secret('SMTP_PASSWORD') }} sau KV store cand se poate.
+#
+#  NOTA runner: am pastrat Process ca sa nu-ti stric setup-ul. Ideal ar fi
+#  Docker (user non-root, read_only fs) ca sa limitezi impactul oricarei
+#  injectii ramase. Vezi comentariul de la fiecare task.
+# ==========================================================================
+
+variables:
+  ffsend_host: "https://send.sts.ro"
+  ffsend_expiry_days: "2"
+  ffsend_downloads: "5"
+
+  mail_from: "noreply@sts.ro"
+  mail_domain: "stsnet.ro"
+  # adrese de administrator pentru alertele care nu ajung la user
+  # (erori de validare, RCPT respins, mail final esuat). Poate fi una
+  # singura sau o lista separata prin ',' sau ';'. Lasa gol ("") pentru
+  # a dezactiva alertele.
+  # ex: "admin1@stsnet.ro,admin2@stsnet.ro"
+  mail_admin: "iustin.ciobanu@stsnet.ro;marius.boros@stsnet.ro"
+  smtp_host: "mail.stsnet.ro"
+  smtp_port: "587"
+  smtp_user: "noreply"
+  smtp_password: ""            # <-- risc rezidual asumat (vezi antet)
+  # ---- SUBIECTUL SI CORPUL MAILULUI DE SUCCES: se modifica doar aici ------
+  # Subiectul se trimite exact cum e scris (merg si diacritice).
+  mail_subject_ok: "Transfer"
+  # Corpul e HTML. Marcaje inlocuite automat:
+  #   [LINK] linkul de descarcare      [ARHIVA] numele arhivei
+  #   [ZILE] zile de valabilitate      [DESCARCARI] nr. maxim de descarcari
+  #   [MESAJ] continutul mesaj.txt din arhiva (gol daca nu exista)
+  mail_body_ok: |
+    <p>Buna ziua,</p>
+    <p>Aveti un transfer de fisiere disponibil la linkul de mai jos:</p>
+    <p>[LINK]</p>
+    [MESAJ]
+    <p>Linkul este valabil [ZILE] zile, pentru cel mult [DESCARCARI] descarcari.</p>
+    <p>Acesta este un mesaj automat. Va rugam sa nu raspundeti.</p>
+  # ------------------------------------------------------------------------
+  mail_subject_err: "[EROARE] Eroare transmitere email"
+  mail_intro_err: "Transferul a esuat:"
+
+  # limita de dimensiune (bytes). 5 GiB implicit. Ajusteaza dupa nevoie.
+  max_size_bytes: "5368709120"
+
+  todo_dir: "/send-files/mail/todo"
+  done_dir: "/send-files/mail/done"
+  errors_dir: "/send-files/mail/errors"
+
+triggers:
+  - id: every_minute
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "* * * * *"
+
+pluginDefaults:
+  - type: io.kestra.plugin.scripts.shell.Commands
+    values:
+      logLevel: INFO
+
+tasks:
+  # ------------------------------------------------------------------------
+  # Listeaza arhivele .zip din todo si le serializeaza corect ca JSON.
+  # Numele de fisier este DATA, nu cod: json.dumps escapeaza tot ce trebuie,
+  # deci un nume "ostil" nu mai poate sparge structura de output.
+  # ------------------------------------------------------------------------
+  - id: list_archives
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.core.runner.Process
+    env:
+      TODO_DIR: "{{ vars.todo_dir }}"
+    commands:
+      - |
+        python3 - <<'PY'
+        import os, json
+        todo = os.environ["TODO_DIR"]
+        out = []
+        try:
+            for name in sorted(os.listdir(todo)):
+                p = os.path.join(todo, name)
+                if os.path.isfile(p) and name.lower().endswith(".zip"):
+                    out.append(name)
+        except FileNotFoundError:
+            pass
+        print("::" + json.dumps({"outputs": {"archives": out}}) + "::")
+        PY
+
+  # ------------------------------------------------------------------------
+  # Proceseaza fiecare arhiva pe rand. O arhiva cazuta NU le opreste pe
+  # celelalte (fail() muta in errors si iese cu 0).
+  # ------------------------------------------------------------------------
+  - id: process_each
+    type: io.kestra.plugin.core.flow.ForEach
+    concurrencyLimit: 1
+    values: "{{ outputs.list_archives.vars.archives }}"
+    tasks:
+      - id: transfer
+        type: io.kestra.plugin.scripts.shell.Commands
+        taskRunner:
+          type: io.kestra.plugin.core.runner.Process
+        # Toata configuratia + numele fisierului trec prin ENV, nu prin
+        # interpolarea de template in corpul scriptului. Asta e cheia care
+        # inchide injectia de comenzi: ARCH e o valoare, nu sursa de shell.
+        env:
+          ARCH: "{{ taskrun.value }}"
+          TODO_DIR: "{{ vars.todo_dir }}"
+          DONE_DIR: "{{ vars.done_dir }}"
+          ERRORS_DIR: "{{ vars.errors_dir }}"
+          MAIL_FROM: "{{ vars.mail_from }}"
+          MAIL_DOMAIN: "{{ vars.mail_domain }}"
+          MAIL_ADMIN: "{{ vars.mail_admin }}"
+          SMTP_HOST: "{{ vars.smtp_host }}"
+          SMTP_PORT: "{{ vars.smtp_port }}"
+          SMTP_USER: "{{ vars.smtp_user }}"
+          SMTP_PASSWORD: "{{ vars.smtp_password }}"
+          FFSEND_HOST: "{{ vars.ffsend_host }}"
+          FFSEND_EXPIRY_DAYS: "{{ vars.ffsend_expiry_days }}"
+          FFSEND_DOWNLOADS: "{{ vars.ffsend_downloads }}"
+          MAX_SIZE_BYTES: "{{ vars.max_size_bytes }}"
+          MAIL_SUBJECT_OK: "{{ vars.mail_subject_ok }}"
+          MAIL_SUBJECT_ERR: "{{ vars.mail_subject_err }}"
+          MAIL_BODY_OK: "{{ vars.mail_body_ok }}"
+          MAIL_INTRO_ERR: "{{ vars.mail_intro_err }}"
+        commands:
+          - |
+            set -eu
+            # nota: /bin/sh de pe worker e dash -> fara 'pipefail'.
+            # singurul pipe critic (grep|head) e protejat cu '|| true',
+            # iar upload-ul e prins cu 'if !'.
+
+            WORK="$(mktemp -d)"
+            trap 'rm -rf "$WORK"' EXIT
+
+            # normalizeaza valoarea primita de la ForEach:
+            #  - elimina CR/LF (unele versiuni Kestra le adauga)
+            #  - scoate ghilimelele care eventual inconjoara valoarea JSON
+            #  - taie spatiile de la capete
+            ARCH="$(printf '%s' "$ARCH" | tr -d '\r\n')"
+            case "$ARCH" in
+              \"*\") ARCH="${ARCH#\"}"; ARCH="${ARCH%\"}" ;;
+            esac
+            ARCH="$(printf '%s' "$ARCH" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+
+            ZIP="$TODO_DIR/$ARCH"
+
+            echo "=============================================="
+            echo "Procesez arhiva: $ARCH"
+
+            # ---- helpers ----------------------------------------------------
+
+            # escaping pentru continut pus in HTML (corp mail)
+            html_escape() {
+              printf '%s' "$1" \
+                | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' \
+                      -e 's/>/\&gt;/g'  -e 's/"/\&quot;/g'
+            }
+
+            # subiect pe o linie; diacriticele se codifica RFC 2047
+            encode_subject() {
+              SUBJ="$1" python3 - <<'PY'
+            import os, re, sys
+            from email.header import Header
+            t = os.environb[b"SUBJ"].decode("utf-8", "replace")
+            t = re.sub(r"[\x00-\x1f\x7f]+", " ", t).strip()
+            if not t.isascii():
+                t = Header(t, "utf-8", header_name="Subject").encode(linesep="\r\n")
+            sys.stdout.buffer.write(t.encode("ascii"))
+            PY
+            }
+
+            # mutare fara coliziuni tacute; erorile NU sunt suprimate orbeste
+            safe_move() {
+              _src="$1"; _dstdir="$2"
+              mkdir -p "$_dstdir"
+              _base="$(basename "$_src")"
+              _dst="$_dstdir/$_base"
+              if [ -e "$_dst" ]; then
+                # Nume deja existent -> sufixam INAINTEA extensiei cu un
+                # marker care contine caractere ce SPARG validarea intentionat
+                # (parantezele nu sunt in listele albe). Motivul: daca cineva
+                # muta accidental fisierul redenumit inapoi in todo, el trebuie
+                # sa esueze zgomotos la validare, NU sa treaca cu un destinatar
+                # gresit (prefixele numerice erau interpretate drept timestamp).
+                _stem="${_base%.*}"
+                _ext="${_base##*.}"
+                [ "$_stem.$_ext" = "$_base" ] || _stem="$_base"  # fara extensie
+                _dst="$_dstdir/${_stem}(dup-$(date +%s)).${_ext}"
+              fi
+              if ! mv "$_src" "$_dst"; then
+                echo "  ATENTIE: mutarea $_src -> $_dst a esuat"
+                return 1
+              fi
+            }
+
+            NETRC="$WORK/.netrc"
+            write_netrc() {
+              printf 'machine %s login %s password %s\n' \
+                "$SMTP_HOST" "$SMTP_USER" "$SMTP_PASSWORD" > "$NETRC"
+              chmod 600 "$NETRC"
+            }
+
+            # trimite mail catre un destinatar explicit:
+            #   $1 = destinatari (unul sau mai multi separati prin virgula sau ';')
+            #   $2 = subiect, $3 = corp HTML (deja escapat)
+            send_to() {
+              _rcpts="$1"; _subj="$(encode_subject "$2")"; _body="$3"
+              _eml="$WORK/mail.eml"
+
+              # normalizeaza separatorii ('; ,' -> newline) si construieste
+              # header To: (lista, cu virgule) + argumentele --mail-rcpt (unul per adresa)
+              _to_hdr=""
+              set --
+              _list="$(printf '%s' "$_rcpts" | tr ',;' '\n\n')"
+              _oldifs="$IFS"; IFS='
+              '
+              for _r in $_list; do
+                _r="$(printf '%s' "$_r" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+                [ -n "$_r" ] || continue
+                if [ -z "$_to_hdr" ]; then _to_hdr="$_r"; else _to_hdr="$_to_hdr, $_r"; fi
+                set -- "$@" --mail-rcpt "$_r"
+              done
+              IFS="$_oldifs"
+              [ -n "$_to_hdr" ] || { echo "  (fara destinatari valizi -> nu trimit)"; return 1; }
+
+              {
+                printf 'From: %s\r\n' "$MAIL_FROM"
+                printf 'To: %s\r\n' "$_to_hdr"
+                printf 'Subject: %s\r\n' "$_subj"
+                printf 'MIME-Version: 1.0\r\n'
+                printf 'Content-Type: text/html; charset=UTF-8\r\n'
+                printf '\r\n'
+                # toate liniile corpului se termina in CRLF (cerut de SMTP)
+                printf '%s\n' "$_body" | tr -d '\r' | sed 's/$/\r/'
+              } > "$_eml"
+
+              if curl -sS --url "smtp://$SMTP_HOST:$SMTP_PORT" --ssl-reqd \
+                   --netrc-file "$NETRC" \
+                   --mail-from "$MAIL_FROM" \
+                   "$@" \
+                   --upload-file "$_eml"; then
+                echo "  mail trimis catre: $_to_hdr"
+                return 0
+              else
+                echo "  ATENTIE: trimiterea mailului catre [$_to_hdr] a esuat (RCPT/SMTP)"
+                return 1
+              fi
+            }
+
+            # trimite catre destinatarul extras din nume ($MAIL_TO)
+            send_mail() { send_to "$MAIL_TO" "$1" "$2"; }
+
+            # alerteaza adminul (daca e configurat). Nu esueaza procesarea.
+            # MAIL_ADMIN poate fi o singura adresa sau o lista separata prin ',' sau ';'.
+            notify_admin() {
+              [ -n "$MAIL_ADMIN" ] || { echo "  (mail_admin gol -> fara alerta admin)"; return 0; }
+              send_to "$MAIL_ADMIN" "$1" "$2" || true
+            }
+
+            # RCPT probe: verifica existenta userului pe SMTP INAINTE de upload.
+            # Foloseste --mail-rcpt fara --upload-file, deci sesiunea se inchide
+            # inainte de DATA -> NU se transmite mesaj real, doar se testeaza RCPT.
+            # exit 0 = acceptat, exit != 0 = respins (5xx sau eroare de retea).
+            rcpt_probe() {
+              _rcpt="$1"
+              curl -sS --url "smtp://$SMTP_HOST:$SMTP_PORT" --ssl-reqd \
+                   --netrc-file "$NETRC" \
+                   --mail-from "$MAIL_FROM" \
+                   --mail-rcpt "$_rcpt" \
+                   >"$WORK/probe.out" 2>&1
+            }
+
+            # esec inainte sa avem un destinatar de incredere (validare nume/user).
+            # Nu putem deriva un destinatar corect din numele stricat, deci NU
+            # ghicim -> alertam adminul (adresa fixa) ca sa nu esueze in tacere.
+            fail_nomail() {
+              echo "EROARE (validare)  arhiva=$ARCH  motiv: $1"
+              _arch_h="$(html_escape "$ARCH")"
+              _msg_h="$(html_escape "$1")"
+              _body="<p>Arhiva respinsa la validare (fara destinatar derivabil din nume).</p><ul>"
+              _body="$_body<li><b>Arhiva:</b> $_arch_h</li>"
+              _body="$_body<li><b>Motiv:</b> $_msg_h</li></ul>"
+              notify_admin "$MAIL_SUBJECT_ERR (validare) - $ARCH" "$_body"
+              safe_move "$ZIP" "$ERRORS_DIR" || true
+              echo "=============================================="
+              exit 0
+            }
+
+            # esec cu destinatar validat: trimite si mail de eroare
+            fail() {
+              _stage="$1"; _msg="$2"
+              echo "EROARE  arhiva=$ARCH  etapa=$_stage"
+              echo "        mesaj: $_msg"
+              _arch_h="$(html_escape "$ARCH")"
+              _stage_h="$(html_escape "$_stage")"
+              _msg_h="$(html_escape "$_msg")"
+              _body="<p>$(html_escape "$MAIL_INTRO_ERR")</p><ul>"
+              _body="$_body<li><b>Arhiva:</b> $_arch_h</li>"
+              _body="$_body<li><b>Etapa:</b> $_stage_h</li>"
+              _body="$_body<li><b>Mesaj:</b> $_msg_h</li></ul>"
+              send_mail "$MAIL_SUBJECT_ERR - $ARCH" "$_body" || true
+              safe_move "$ZIP" "$ERRORS_DIR" || true
+              echo "=============================================="
+              exit 0
+            }
+
+            # ---- 0. netrc pentru curl (credentialele nu ajung in linia de
+            # comanda, deci nu apar in 'ps'). Necesar si pentru alerta admin.
+            write_netrc
+
+            # ---- 1. validarea numelui de fisier (lista alba stricta) --------
+            # format: TIMESTAMP_USER.zip (ex: 20261216-083718_ion.popescu.zip)
+            #   TIMESTAMP : cifre + cratima, fara underscore
+            #   USER      : partea locala a adresei, cu un PUNCT (nume.prenume);
+            #               prenumele compus poate avea '_' INAINTE de punct
+            #               (ex: ion_i.popescu)
+            case "$ARCH" in
+              ""|.|..) fail_nomail "nume gol sau relativ" ;;
+              */*)     fail_nomail "nume cu separator de cale" ;;
+            esac
+            if ! printf '%s' "$ARCH" \
+                 | grep -qE '^[0-9][0-9-]{6,20}_[A-Za-z0-9._-]+\.zip$'; then
+              fail_nomail "nume nevalid: format asteptat TIMESTAMP_nume.prenume.zip"
+            fi
+
+            # ---- 2. derivarea + validarea destinatarului -------------------
+            # USER = tot ce e intre primul '_' si '.zip'. Dupa punct nu acceptam '_':
+            # un nume in formatul vechi (..._nume.prenume_SUBIECT.zip) ar da altfel
+            # o adresa gresita, asa ca merge in errors.
+            STEM="${ARCH%.*}"          # fara extensie
+            USER="${STEM#*_}"          # taie timestamp-ul + primul _
+            case "$USER" in
+              *.*_*) fail_nomail "text in plus dupa user (asteptat TIMESTAMP_nume.prenume.zip): $USER" ;;
+              *.*)   ;;
+              *)     fail_nomail "nu pot determina userul (username-ul nu contine punct): $USER" ;;
+            esac
+
+            USER="$(printf '%s' "$USER" | tr 'A-Z' 'a-z')"
+            if ! printf '%s' "$USER" \
+                 | grep -qE '^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$'; then
+              fail_nomail "partea locala a adresei este nevalida: $USER"
+            fi
+            MAIL_TO="$USER@$MAIL_DOMAIN"
+            echo "Destinatar extras: $MAIL_TO"
+
+            # ---- 3. verificari pe fisier -----------------------------------
+            [ -f "$ZIP" ] || fail "check" "arhiva nu exista pe disc"
+
+            # stabilitate (anti TOCTOU: fisier inca in curs de copiere)
+            S1="$(stat -c%s "$ZIP")"; sleep 2; S2="$(stat -c%s "$ZIP")"
+            [ "$S1" = "$S2" ] || fail "stabilitate" "fisierul inca se scrie"
+
+            # dimensiune maxima
+            if [ "$S2" -gt "$MAX_SIZE_BYTES" ]; then
+              fail "dimensiune" "arhiva depaseste limita ($S2 > $MAX_SIZE_BYTES)"
+            fi
+
+            # tip MIME
+            if command -v file >/dev/null 2>&1; then
+              MT="$(file -b --mime-type "$ZIP")"
+              [ "$MT" = "application/zip" ] || fail "tip" "nu este zip: $MT"
+            else
+              echo "  AVERTISMENT: 'file' indisponibil, sar peste verificarea de tip"
+            fi
+
+            # integritate zip
+            if command -v unzip >/dev/null 2>&1; then
+              unzip -tqq "$ZIP" >/dev/null 2>&1 || fail "integritate" "arhiva zip corupta"
+            else
+              echo "  AVERTISMENT: 'unzip' indisponibil, sar peste verificarea de integritate"
+            fi
+
+            # antivirus (fail-closed: daca scanner-ul semnaleaza ceva, oprim)
+            if command -v clamdscan >/dev/null 2>&1; then
+              clamdscan --no-summary "$ZIP" >"$WORK/av.out" 2>&1 \
+                || fail "antivirus" "scanare esuata / posibil malware"
+            elif command -v clamscan >/dev/null 2>&1; then
+              clamscan --no-summary "$ZIP" >"$WORK/av.out" 2>&1 \
+                || fail "antivirus" "scanare esuata / posibil malware"
+            else
+              echo "  AVERTISMENT: niciun scanner AV (clamdscan/clamscan lipsesc)"
+            fi
+            
+            # ---- 3e. extrage mesaj.txt din arhiva (pt corpul mailului) ------
+            # Scoatem DOAR continutul intrarii "mesaj.txt" si il scriem intr-un
+            # fisier controlat din $WORK. Calea din arhiva NU e folosita la
+            # scriere -> zip-slip nu se aplica aici. Lipsa fisierului = nu e eroare.
+            MSG_FILE="$WORK/mesaj.txt"
+            MSG_RC=0
+            python3 - "$ZIP" "$MSG_FILE" <<'PY' || MSG_RC=$?
+            import sys, zipfile
+            src, out = sys.argv[1], sys.argv[2]
+            MAX = 1 * 1024 * 1024  # 1 MiB limita pt mesaj
+            with zipfile.ZipFile(src) as z:
+                target = None
+                for i in z.infolist():
+                    if i.is_dir():
+                        continue
+                    base = i.filename.replace("\\", "/").rsplit("/", 1)[-1]
+                    if base.lower() == "mesaj.txt":
+                        target = i
+                        break
+                if target is None:
+                    sys.exit(3)          # nu exista mesaj.txt
+                if target.file_size > MAX:
+                    sys.exit(4)          # prea mare
+                with z.open(target) as f, open(out, "wb") as o:
+                    o.write(f.read())
+            PY
+
+            case "$MSG_RC" in
+              0) echo "  mesaj.txt extras ($(stat -c%s "$MSG_FILE") bytes)" ;;
+              3) echo "  (arhiva nu contine mesaj.txt -> mail fara mesaj)" ;;
+              4) echo "  (mesaj.txt depaseste 1 MiB -> ignorat)" ;;
+              *) echo "  (nu am putut extrage mesaj.txt: rc=$MSG_RC -> ignorat)" ;;
+            esac
+            [ "$MSG_RC" = 0 ] || rm -f "$MSG_FILE"
+
+            # ---- 4. RCPT probe (verifica userul INAINTE de upload) --------
+            # Ideea: nu urcam nimic pe Send daca destinatarul nu exista pe SMTP.
+            # Deschidem o sesiune SMTP pana la RCPT TO fara --upload-file, deci
+            # nu se trimite corp de mesaj. Serverul respinge la RCPT (ex: 550)
+            # daca userul nu exista -> sarim peste upload si alertam adminul.
+            # Nota: unele servere accepta orice RCPT (relay indulgent). In acel
+            # caz probe-ul trece, upload-ul se face, iar respingerea reala vine
+            # la mailul cu link -> tot cade in ramura de alerta admin de la final.
+            if ! rcpt_probe "$MAIL_TO"; then
+              echo "  RCPT probe RESPINS pentru $MAIL_TO -> nu urc pe Send"
+              _probe_msg="$(cat "$WORK/probe.out" 2>/dev/null | tr -d '\r' | tail -c 500)"
+              _arch_h="$(html_escape "$ARCH")"
+              _rcpt_h="$(html_escape "$MAIL_TO")"
+              _probe_h="$(html_escape "$_probe_msg")"
+              _body="<p>Arhiva NU a fost incarcata pe Send: destinatarul derivat din numele fisierului nu exista pe serverul SMTP (RCPT respins).</p><ul>"
+              _body="$_body<li><b>Arhiva:</b> $_arch_h</li>"
+              _body="$_body<li><b>Destinatar incercat:</b> $_rcpt_h</li>"
+              _body="$_body<li><b>Raspuns SMTP:</b> <pre>$_probe_h</pre></li>"
+              _body="$_body</ul><p>Arhiva a fost mutata in <code>errors</code>. Verificati numele fisierului.</p>"
+              notify_admin "$MAIL_SUBJECT_ERR (destinatar inexistent) - $ARCH" "$_body"
+              safe_move "$ZIP" "$ERRORS_DIR" || true
+              echo "=============================================="
+              exit 0
+            fi
+            echo "  RCPT probe OK pentru $MAIL_TO"
+
+            # ---- 5. upload cu ffsend ---------------------------------------
+            # respectam variabilele declarate (expiry / downloads).
+            # Optional pentru un flux inter->intra: adauga --password si
+            # transmite parola pe alt canal.
+            export HOME="$WORK"
+            if ! ffsend upload "$ZIP" \
+                 --host "$FFSEND_HOST" \
+                 --expiry-time "${FFSEND_EXPIRY_DAYS}d" \
+                 --downloads "$FFSEND_DOWNLOADS" \
+                 --no-interact --incognito \
+                 > "$WORK/ffsend.out" 2>&1; then
+              # NU logam output-ul brut (poate contine owner-token)
+              fail "upload" "ffsend a esuat (vezi output-ul suprimat din motive de securitate)"
+            fi
+
+            # ---- 6. extragerea + validarea link-ului -----------------------
+            LINK="$(grep -Eo 'https://[^[:space:]]+' "$WORK/ffsend.out" | head -n1 || true)"
+            [ -n "$LINK" ] || fail "link" "nu am gasit link https in output-ul ffsend"
+            if ! printf '%s' "$LINK" \
+                 | grep -qE '^https://[A-Za-z0-9._~:/?#@!$&()*+,;=%-]+$'; then
+              fail "link" "link cu caractere neasteptate"
+            fi
+
+            # ---- 7. succes -------------------------------------------------
+            # corpul din mail_body_ok, cu marcajele inlocuite intr-o singura trecere
+            # (un "[LINK]" scris in mesaj.txt ramane text). Valorile sunt escapate.
+            BODY="$(LINK="$LINK" ARCH="$ARCH" python3 - "$MSG_FILE" <<'PY'
+            import html, os, re, sys
+            env = lambda k: os.environb.get(k.encode(), b"").decode("utf-8", "replace")
+            msg = ""
+            if os.path.isfile(sys.argv[1]):
+                raw = open(sys.argv[1], "rb").read()
+                try:
+                    msg = raw.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    msg = raw.decode("cp1250", "replace")
+                msg = msg.replace("\x00", "").strip()
+            if msg:
+                msg = '<div style="white-space:pre-wrap;">' + html.escape(msg) + "</div>"
+            link = html.escape(env("LINK"))
+            values = {
+                "LINK": '<a href="%s">%s</a>' % (link, link),
+                "ARHIVA": html.escape(env("ARCH")),
+                "ZILE": html.escape(env("FFSEND_EXPIRY_DAYS")),
+                "DESCARCARI": html.escape(env("FFSEND_DOWNLOADS")),
+                "MESAJ": msg,
+            }
+            body = env("MAIL_BODY_OK")
+            if "[LINK]" not in body:
+                body += "\n<p>[LINK]</p>"     # mailul nu pleaca niciodata fara link
+            body = re.sub(r"\[(LINK|ARHIVA|ZILE|DESCARCARI|MESAJ)\]",
+                          lambda m: values[m.group(1)], body)
+            sys.stdout.buffer.write(body.encode("utf-8"))
+            PY
+            )" || fail "mail" "nu am putut construi corpul mailului"
+            if send_mail "$MAIL_SUBJECT_OK" "$BODY"; then
+              if safe_move "$ZIP" "$DONE_DIR"; then
+                echo "OK      arhiva=$ARCH  incarcata, mail trimis, mutata in done"
+              else
+                echo "ATENTIE arhiva=$ARCH  trimisa dar NU s-a putut muta in done"
+              fi
+              echo "        link trimis catre $MAIL_TO"
+            else
+              echo "EROARE  arhiva=$ARCH  upload OK dar mailul catre $MAIL_TO a esuat"
+              echo "        -> NU se muta in done; o mut in errors"
+              echo "        atentie: la o reprocesare, upload-ul ffsend se va reface (link nou)"
+
+              # Alerteaza adminul: destinatarul derivat nu exista / a fost respins
+              # de SMTP (ex: 550 unknown user). Cazul tipic: numele fisierului
+              # respecta formatul, dar adresa rezultata nu e reala (ex: prefix
+              # numeric adaugat accidental in nume).
+              _arch_h="$(html_escape "$ARCH")"
+              _rcpt_h="$(html_escape "$MAIL_TO")"
+              _link_h="$(html_escape "$LINK")"
+              _body="<p>Arhiva a fost incarcata cu succes pe Send, dar mailul catre destinatarul derivat din numele fisierului NU a putut fi livrat (probabil adresa nu exista).</p><ul>"
+              _body="$_body<li><b>Arhiva:</b> $_arch_h</li>"
+              _body="$_body<li><b>Destinatar incercat:</b> $_rcpt_h</li>"
+              _body="$_body<li><b>Link Send (valabil, dar netransmis):</b> <a href=\"$_link_h\">$_link_h</a></li>"
+              _body="$_body</ul><p>Arhiva a fost mutata in <code>errors</code>. Verificati numele fisierului si eventual retransmiteti link-ul manual.</p>"
+              notify_admin "$MAIL_SUBJECT_ERR (destinatar invalid) - $ARCH" "$_body"
+
+              safe_move "$ZIP" "$ERRORS_DIR" || true
+            fi
+            echo "=============================================="
+            exit 0
+
+  - id: purge_files
+    type: io.kestra.plugin.core.storage.PurgeCurrentExecutionFiles
+
+errors:
+  - id: flow_failed_log
+    type: io.kestra.plugin.core.log.Log
+    level: ERROR
+    message: "Flow-ul de transfer a esuat."
+
+disabled: false
